@@ -91,6 +91,11 @@
     return tracklist[0] || null;
   }
 
+  function areSubtitlesEnabled() {
+    const subtitlesButton = document.querySelector('.ytp-subtitles-button');
+    return subtitlesButton && subtitlesButton.getAttribute('aria-pressed') === 'true';
+  }
+
   function getTracklistHash(tracklist) {
     if (!Array.isArray(tracklist)) return '';
     return tracklist.map(t => `${t.languageCode || ''}:${t.kind || ''}`).sort().join('|');
@@ -98,6 +103,10 @@
 
   function applyTranslation(player, tracklist) {
     if (!isEnabled) return false;
+    if (!areSubtitlesEnabled()) {
+      logStep('Skipping language selection while subtitles are off', {});
+      return false;
+    }
 
     logImportant('Applying translation', { preferredLanguage });
 
@@ -118,7 +127,9 @@
       }
 
       const currentTrack = (player && typeof player.getOption === 'function') ? player.getOption('captions', 'track') : null;
-      logStep('Caption selection context', { currentTrack: currentTrack && currentTrack.languageCode ? currentTrack.languageCode : null });
+      logStep('Caption selection context', {
+        currentTrack: currentTrack && currentTrack.languageCode ? currentTrack.languageCode : null
+      });
 
       const nativeTrack = normalizedTracklist.find(t => (t.languageCode || '').toLowerCase() === (preferredLanguage || '').toLowerCase());
       if (nativeTrack) {
@@ -129,15 +140,6 @@
             logStep('setOption native track succeeded', { languageCode: nativeTrack.languageCode });
           } catch (setError) {
             logStep('setOption native track failed', { error: String(setError) });
-          }
-        }
-
-        if (player && typeof player.toggleSubtitlesOn === 'function') {
-          try {
-            player.toggleSubtitlesOn();
-            logStep('toggleSubtitlesOn succeeded', {});
-          } catch (toggleError) {
-            logStep('toggleSubtitlesOn failed', { error: String(toggleError) });
           }
         }
 
@@ -193,15 +195,6 @@
           } catch (fallbackError) {
             logStep('setOption English fallback failed', { error: String(fallbackError) });
           }
-        }
-      }
-
-      if (player && typeof player.toggleSubtitlesOn === 'function') {
-        try {
-          player.toggleSubtitlesOn();
-          logStep('toggleSubtitlesOn succeeded', {});
-        } catch (toggleError) {
-          logStep('toggleSubtitlesOn failed', { error: String(toggleError) });
         }
       }
 
@@ -277,6 +270,14 @@
         return;
       }
 
+      if (!areSubtitlesEnabled()) {
+        logStep('Polling stopped; waiting for the user to enable subtitles', { attempt: attempts, videoId });
+        clearInterval(pollIntervalId);
+        pollIntervalId = null;
+        clearRetryTimeouts();
+        return;
+      }
+
       logStep('Polling attempt', { attempt: attempts, videoId, hasTranslatedForCurrentVideo });
       const playerMethods = ['loadModule', 'getOption', 'setOption', 'toggleSubtitlesOn', 'toggleSubtitles', 'getSubtitlesUserSettings'];
       logStep('Player method availability', { methods: playerMethods.filter(name => typeof player[name] === 'function') });
@@ -307,7 +308,7 @@
         const delays = [TRACKLIST_RECHECK_DELAY, TRACKLIST_RECHECK_DELAY * 2, TRACKLIST_RECHECK_DELAY * 3, TRACKLIST_RECHECK_DELAY * 4];
         delays.forEach(delay => {
           const id = setTimeout(() => {
-            if (!hasTranslatedForCurrentVideo && isEnabled && getVideoId() === videoId) {
+            if (!hasTranslatedForCurrentVideo && isEnabled && getVideoId() === videoId && areSubtitlesEnabled()) {
               const retryPlayer = getPlayer();
               let retryTracklist = [];
               try {
@@ -332,6 +333,25 @@
       }
     }, POLL_INTERVAL);
   }
+
+  const subtitleActivationObserver = new MutationObserver(() => {
+    if (
+      isEnabled &&
+      !hasTranslatedForCurrentVideo &&
+      !pollIntervalId &&
+      currentVideoId &&
+      getVideoId() === currentVideoId &&
+      areSubtitlesEnabled()
+    ) {
+      logImportant('Subtitles enabled by the user; applying the saved language.', { videoId: currentVideoId });
+      startTranslationProcess();
+    }
+  });
+  subtitleActivationObserver.observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ['aria-pressed'],
+    subtree: true
+  });
 
   window.addEventListener('message', (event) => {
     if (event.source !== window) return;
