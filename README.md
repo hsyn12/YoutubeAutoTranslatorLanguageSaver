@@ -25,7 +25,19 @@ Turkish, English, German, French, Spanish, Italian, Portuguese, Russian, Arabic,
 
 ## How to use
 
-The extension applies the selected language to each video when its subtitles are on. If subtitles are off, they stay off; turn them on using YouTube's player controls and the extension will then select your preferred language. Changing the saved language or the extension's enabled state takes effect on the current video as well.
+The extension applies the selected language to each video when its subtitles are on. If subtitles are off, they stay off between videos. Enabling them reapplies the saved language, including after a successful earlier selection. Changing the saved language or the extension's enabled state takes effect on the current video as well.
+
+
+
+The extension waits for saved settings and actual caption data before selecting a language. It retries rejected player updates, without spending that retry budget while ads are playing or the player is unavailable.
+
+## Tests
+
+Run the regression tests for navigation, subtitle activation, saved settings, native tracks, retries, and ads:
+
+```sh
+node tests/injected.test.cjs
+```
 
 ## Privacy
 

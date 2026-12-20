@@ -1,14 +1,14 @@
 (function () {
   let preferredLanguage = 'tr';
   let isEnabled = true;
+  let settingsReady = false;
   let hasTranslatedForCurrentVideo = false;
   let pollIntervalId = null;
-  let currentVideoId = '';
   let debug = false;
-  let lastTracklistHash = '';
-  let lastTracklistAttempt = 0;
   let retryTimeoutIds = [];
-  const MAX_ATTEMPTS = 60;
+  let subtitlesWereEnabled = false;
+  const MAX_TRANSLATION_ATTEMPTS = 120;
+  const MAX_IDLE_ATTEMPTS = 600;
   const POLL_INTERVAL = 500;
   const TRACKLIST_RECHECK_DELAY = 3000;
   const MAX_RETRY_TIMEOUTS = 4;
@@ -19,14 +19,10 @@
     debug = false;
   }
 
-  console.log('[YT Auto-Translator] Injected script loaded in MAIN world.');
-
   function getVideoId() {
-    const url = window.location.href;
-    const shortsMatch = url.match(/\/shorts\/([^?&#/]+)/);
+    const shortsMatch = window.location.href.match(/\/shorts\/([^?&#/]+)/);
     if (shortsMatch) return shortsMatch[1];
-    const urlParams = new URLSearchParams(window.location.search);
-    return urlParams.get('v');
+    return new URLSearchParams(window.location.search).get('v');
   }
 
   function isAdPlaying() {
@@ -56,345 +52,275 @@
 
     for (const candidate of candidates) {
       if (!candidate) continue;
-
       const api = candidate.wrappedJSObject || candidate;
-      if (api && typeof api.getOption === 'function' && typeof api.setOption === 'function') {
-        logImportant('getPlayer found player', { tagName: candidate.tagName || candidate.nodeName, hasWrappedJSObject: !!candidate.wrappedJSObject });
-        return api;
-      }
+      if (api && typeof api.getOption === 'function' && typeof api.setOption === 'function') return api;
 
-      if (candidate.getPlayer && typeof candidate.getPlayer === 'function') {
+      if (typeof candidate.getPlayer === 'function') {
         const playerApi = candidate.getPlayer();
         if (playerApi && typeof playerApi.getOption === 'function' && typeof playerApi.setOption === 'function') {
-          logImportant('getPlayer found player via getPlayer()', { tagName: candidate.tagName || candidate.nodeName });
           return playerApi;
         }
       }
     }
-
-    logImportant('getPlayer could not resolve player', { candidates: candidates.map(c => c ? (c.tagName || c.nodeName) : null) });
     return null;
   }
 
-  function getPreferredTrack(tracklist) {
-    const normalizedLang = (preferredLanguage || '').toLowerCase();
+  function normalizeLanguage(language) {
+    return typeof language === 'string' ? language.trim().toLowerCase() : '';
+  }
 
-    const exactMatch = tracklist.find(t => (t.languageCode || '').toLowerCase() === normalizedLang);
-    if (exactMatch) return exactMatch;
+  function languageMatches(language) {
+    const normalized = normalizeLanguage(language);
+    return normalized === preferredLanguage || normalized.startsWith(preferredLanguage + '-');
+  }
 
-    const prefixMatch = tracklist.find(t => (t.languageCode || '').toLowerCase().startsWith(normalizedLang));
-    if (prefixMatch) return prefixMatch;
+  function getTracklist(player) {
+    if (!player || typeof player.getOption !== 'function') return [];
+    const tracklist = player.getOption('captions', 'tracklist');
+    if (!tracklist || typeof tracklist.length !== 'number') return [];
+    return Array.from(tracklist).filter(track => track && normalizeLanguage(track.languageCode));
+  }
 
-    const nonAsrTrack = tracklist.find(t => !t.kind || t.kind !== 'asr');
-    if (nonAsrTrack) return nonAsrTrack;
-
-    return tracklist[0] || null;
+  function getNativeTrack(tracklist, currentTrack) {
+    const nativeTrack = tracklist.find(track => languageMatches(track.languageCode));
+    if (nativeTrack) return nativeTrack;
+    return currentTrack && languageMatches(currentTrack.languageCode) ? currentTrack : null;
   }
 
   function areSubtitlesEnabled() {
+    // YouTube's subtitle button reflects whether captions were last enabled;
+    // it can remain true while an ad temporarily hides captions.
     const subtitlesButton = document.querySelector('.ytp-subtitles-button');
-    return subtitlesButton && subtitlesButton.getAttribute('aria-pressed') === 'true';
+    return !!subtitlesButton && subtitlesButton.getAttribute('aria-pressed') === 'true';
   }
 
-  function getTracklistHash(tracklist) {
-    if (!Array.isArray(tracklist)) return '';
-    return tracklist.map(t => `${t.languageCode || ''}:${t.kind || ''}`).sort().join('|');
-  }
-
-  function applyTranslation(player, tracklist) {
-    if (!isEnabled) return false;
-    if (!areSubtitlesEnabled()) {
-      logStep('Skipping language selection while subtitles are off', {});
-      return false;
+  function stopTranslationProcess() {
+    if (pollIntervalId !== null) {
+      clearInterval(pollIntervalId);
+      pollIntervalId = null;
     }
-
-    logImportant('Applying translation', { preferredLanguage });
-
-    try {
-      if (player && typeof player.loadModule === 'function') {
-        try {
-          player.loadModule('captions');
-          logStep('loadModule captions succeeded', {});
-        } catch (moduleError) {
-          logStep('loadModule captions failed', { error: String(moduleError) });
-        }
-      }
-
-      const normalizedTracklist = Array.isArray(tracklist) ? tracklist : [];
-      logStep('Tracklist state', { length: normalizedTracklist.length, items: normalizedTracklist.slice(0, 6).map(t => ({ languageCode: t.languageCode, kind: t.kind })) });
-      if (normalizedTracklist.length === 0) {
-        logStep('No caption tracks exposed by YouTube for this video', { preferredLanguage });
-      }
-
-      const currentTrack = (player && typeof player.getOption === 'function') ? player.getOption('captions', 'track') : null;
-      logStep('Caption selection context', {
-        currentTrack: currentTrack && currentTrack.languageCode ? currentTrack.languageCode : null
-      });
-
-      const nativeTrack = normalizedTracklist.find(t => (t.languageCode || '').toLowerCase() === (preferredLanguage || '').toLowerCase());
-      if (nativeTrack) {
-        logStep('Found native subtitle track', { languageCode: preferredLanguage });
-        if (player && typeof player.setOption === 'function') {
-          try {
-            player.setOption('captions', 'track', nativeTrack);
-            logStep('setOption native track succeeded', { languageCode: nativeTrack.languageCode });
-          } catch (setError) {
-            logStep('setOption native track failed', { error: String(setError) });
-          }
-        }
-
-        return true;
-      }
-
-      let sourceTrack = getPreferredTrack(normalizedTracklist);
-      let sourceLanguage = null;
-
-      if (sourceTrack) {
-        sourceLanguage = sourceTrack.languageCode;
-        logStep('Translating from source track', { languageCode: sourceLanguage });
-      } else if (currentTrack && currentTrack.languageCode) {
-        sourceLanguage = currentTrack.languageCode;
-        logStep('Translating using current caption language', { languageCode: sourceLanguage });
-      } else {
-        logStep('No source track found; attempting translation fallback using target language only', {});
-      }
-
-      if (player && typeof player.setOption === 'function') {
-        if (sourceLanguage) {
-          try {
-            player.setOption('captions', 'track', {
-              languageCode: sourceLanguage,
-              translationLanguage: {
-                languageCode: preferredLanguage
-              }
-            });
-            logStep('setOption translation track succeeded', { sourceLanguage, preferredLanguage });
-          } catch (setError) {
-            logStep('setOption translation track failed', { error: String(setError) });
-          }
-        } else {
-          try {
-            player.setOption('captions', 'track', {
-              translationLanguage: {
-                languageCode: preferredLanguage
-              }
-            });
-            logStep('setOption translation-only succeeded', { preferredLanguage });
-          } catch (setError) {
-            logStep('setOption translation-only failed', { error: String(setError) });
-          }
-
-          try {
-            player.setOption('captions', 'track', {
-              languageCode: 'en',
-              translationLanguage: {
-                languageCode: preferredLanguage
-              }
-            });
-            logStep('setOption English fallback succeeded', { preferredLanguage });
-          } catch (fallbackError) {
-            logStep('setOption English fallback failed', { error: String(fallbackError) });
-          }
-        }
-      }
-
-      return Boolean(nativeTrack || sourceTrack || (currentTrack && currentTrack.languageCode) || normalizedTracklist.length > 0);
-    } catch (error) {
-      console.error('[YT Auto-Translator] Error setting caption options: ', error);
-      return false;
-    }
-  }
-
-  function clearRetryTimeouts() {
     retryTimeoutIds.forEach(id => clearTimeout(id));
     retryTimeoutIds = [];
   }
 
+  function applyTranslation(player, tracklist) {
+    if (!isEnabled || !settingsReady || !player || typeof player.setOption !== 'function') return false;
+    if (!areSubtitlesEnabled()) return false;
+
+    try {
+      if (typeof player.loadModule === 'function') player.loadModule('captions');
+
+      const normalizedTracklist = Array.isArray(tracklist) ? tracklist : [];
+      const currentTrack = typeof player.getOption === 'function'
+        ? player.getOption('captions', 'track')
+        : null;
+      const nativeTrack = getNativeTrack(normalizedTracklist, currentTrack);
+      const sourceTrack = nativeTrack || normalizedTracklist[0] || currentTrack;
+      const sourceLanguage = sourceTrack && normalizeLanguage(sourceTrack.languageCode);
+
+      if (!sourceLanguage) {
+        logStep('No caption source is ready yet; waiting for YouTube caption data.', {});
+        return false;
+      }
+
+      const nextTrack = nativeTrack || {
+        languageCode: sourceTrack.languageCode,
+        translationLanguage: { languageCode: preferredLanguage }
+      };
+      player.setOption('captions', 'track', nextTrack);
+
+      if (typeof player.loadModule === 'function') player.loadModule('captions');
+
+      // Tracklist presence is not proof of success. Confirm YouTube no longer
+      // reports the old default language; otherwise leave the retry loop alive.
+      const selectedTrack = typeof player.getOption === 'function'
+        ? player.getOption('captions', 'track')
+        : nextTrack;
+      const selectedLanguage = normalizeLanguage(selectedTrack && selectedTrack.languageCode);
+      const translatedLanguage = normalizeLanguage(
+        selectedTrack && selectedTrack.translationLanguage && selectedTrack.translationLanguage.languageCode
+      );
+      const isSelected = nativeTrack
+        ? languageMatches(selectedLanguage)
+        : translatedLanguage === preferredLanguage || languageMatches(selectedLanguage);
+
+      if (!isSelected) {
+        logStep('YouTube has not accepted the saved language yet; will retry.', {
+          preferredLanguage,
+          selectedLanguage: selectedLanguage || null
+        });
+        return false;
+      }
+
+      logStep('Saved caption language applied.', {
+        preferredLanguage,
+        sourceLanguage: sourceLanguage
+      });
+      return true;
+    } catch (error) {
+      logStep('Caption selection failed; will retry.', { error: String(error) });
+      return false;
+    }
+  }
+
   function startTranslationProcess() {
-    if (pollIntervalId) {
-      clearInterval(pollIntervalId);
-      pollIntervalId = null;
-    }
-
-    clearRetryTimeouts();
-
-    if (!isEnabled) {
-      logImportant('Auto-translation is disabled by settings.', {});
-      return;
-    }
+    stopTranslationProcess();
+    if (!isEnabled || !settingsReady) return;
 
     const videoId = getVideoId();
-    if (!videoId) {
-      currentVideoId = '';
-      return;
-    }
+    if (!videoId) return;
 
-    const isSameVideo = videoId === currentVideoId;
-    currentVideoId = videoId;
-    lastTracklistHash = '';
-    lastTracklistAttempt = 0;
     hasTranslatedForCurrentVideo = false;
+    subtitlesWereEnabled = areSubtitlesEnabled();
+    let translationAttempts = 0;
+    let idleAttempts = 0;
 
-    if (!isSameVideo) {
-      logImportant('New video detected, starting translation process.', { videoId });
-    }
-
-    let attempts = 0;
+    logImportant('Waiting to apply the saved caption language.', { videoId, preferredLanguage });
 
     pollIntervalId = setInterval(() => {
-      attempts++;
-
-      if (hasTranslatedForCurrentVideo || !isEnabled || getVideoId() !== videoId) {
-        clearInterval(pollIntervalId);
-        pollIntervalId = null;
-        clearRetryTimeouts();
+      if (!settingsReady || !isEnabled || getVideoId() !== videoId) {
+        stopTranslationProcess();
         return;
       }
 
-      if (attempts > MAX_ATTEMPTS) {
-        logImportant('Max attempts reached. Stopping.', {});
-        clearInterval(pollIntervalId);
-        pollIntervalId = null;
-        clearRetryTimeouts();
-        return;
-      }
-
-      if (isAdPlaying()) {
-        logStep('Polling skipped; ad playing', { attempt: attempts, videoId });
+      // Navigation and current captions may take time to arrive. None of these
+      // waiting states should spend the real caption-selection retry budget.
+      if (isAdPlaying()) return;
+      if (!areSubtitlesEnabled()) {
+        stopTranslationProcess();
         return;
       }
 
       const player = getPlayer();
       if (!player) {
-        logStep('Polling skipped; player unavailable', { attempt: attempts, videoId });
+        idleAttempts++;
+        if (idleAttempts > MAX_IDLE_ATTEMPTS) stopTranslationProcess();
         return;
       }
 
-      if (!areSubtitlesEnabled()) {
-        logStep('Polling stopped; waiting for the user to enable subtitles', { attempt: attempts, videoId });
-        clearInterval(pollIntervalId);
-        pollIntervalId = null;
-        clearRetryTimeouts();
-        return;
-      }
-
-      logStep('Polling attempt', { attempt: attempts, videoId, hasTranslatedForCurrentVideo });
-      const playerMethods = ['loadModule', 'getOption', 'setOption', 'toggleSubtitlesOn', 'toggleSubtitles', 'getSubtitlesUserSettings'];
-      logStep('Player method availability', { methods: playerMethods.filter(name => typeof player[name] === 'function') });
-
-      let tracklist = [];
+      let tracklist;
       try {
-        const trackedTracks = player.getOption('captions', 'tracklist');
-        if (trackedTracks && Array.isArray(trackedTracks)) {
-          tracklist = trackedTracks;
-        } else if (trackedTracks && trackedTracks.length) {
-          tracklist = trackedTracks;
-        }
-      } catch (err) {
-        // Captions module might not be fully loaded yet.
+        tracklist = getTracklist(player);
+      } catch (error) {
+        idleAttempts++;
+        if (idleAttempts > MAX_IDLE_ATTEMPTS) stopTranslationProcess();
+        return;
       }
 
-      const tracklistHash = getTracklistHash(tracklist);
-      const tracklistChanged = tracklistHash !== lastTracklistHash;
-      if (tracklistChanged) {
-        logStep('Tracklist changed', { hash: tracklistHash, previousHash: lastTracklistHash });
-        lastTracklistHash = tracklistHash;
-        lastTracklistAttempt = attempts;
+      const currentTrack = player.getOption('captions', 'track');
+      if (tracklist.length === 0 && !normalizeLanguage(currentTrack && currentTrack.languageCode)) {
+        idleAttempts++;
+        if (idleAttempts > MAX_IDLE_ATTEMPTS) stopTranslationProcess();
+        return;
       }
 
-      const shouldRetry = tracklistChanged && attempts > 1 && !hasTranslatedForCurrentVideo;
-      if (shouldRetry && retryTimeoutIds.length < MAX_RETRY_TIMEOUTS) {
-        logStep('Tracklist changed, scheduling retries', {});
-        const delays = [TRACKLIST_RECHECK_DELAY, TRACKLIST_RECHECK_DELAY * 2, TRACKLIST_RECHECK_DELAY * 3, TRACKLIST_RECHECK_DELAY * 4];
-        delays.forEach(delay => {
+      translationAttempts++;
+      if (translationAttempts > MAX_TRANSLATION_ATTEMPTS) {
+        logImportant('Caption selection retries exhausted; enable captions again to retry.', { videoId });
+        stopTranslationProcess();
+        return;
+      }
+
+      // A late tracklist update can race the first selection. Pending delayed
+      // checks remain active only until one selection actually succeeds.
+      if (retryTimeoutIds.length === 0) {
+        [1, 2, 3, 4].slice(0, MAX_RETRY_TIMEOUTS).forEach(multiplier => {
           const id = setTimeout(() => {
-            if (!hasTranslatedForCurrentVideo && isEnabled && getVideoId() === videoId && areSubtitlesEnabled()) {
-              const retryPlayer = getPlayer();
-              let retryTracklist = [];
-              try {
-                const tracked = retryPlayer ? retryPlayer.getOption('captions', 'tracklist') : null;
-                if (tracked && Array.isArray(tracked)) retryTracklist = tracked;
-                else if (tracked && tracked.length) retryTracklist = tracked;
-              } catch (e) { /* ignore */ }
-              applyTranslation(retryPlayer, retryTracklist);
+            retryTimeoutIds = retryTimeoutIds.filter(timeoutId => timeoutId !== id);
+            if (hasTranslatedForCurrentVideo || !isEnabled || !settingsReady || getVideoId() !== videoId) return;
+            const retryPlayer = getPlayer();
+            let retryTracklist = [];
+            try {
+              retryTracklist = getTracklist(retryPlayer);
+            } catch (error) {
+              return;
             }
-          }, delay);
+            if (applyTranslation(retryPlayer, retryTracklist)) {
+              hasTranslatedForCurrentVideo = true;
+              stopTranslationProcess();
+            }
+          }, TRACKLIST_RECHECK_DELAY * multiplier);
           retryTimeoutIds.push(id);
         });
       }
 
-      const success = applyTranslation(player, tracklist);
-      logStep('applyTranslation result', { success, tracklistLength: tracklist.length });
-      if (success) {
+      if (applyTranslation(player, tracklist)) {
         hasTranslatedForCurrentVideo = true;
-        clearInterval(pollIntervalId);
-        pollIntervalId = null;
-        clearRetryTimeouts();
+        stopTranslationProcess();
       }
     }, POLL_INTERVAL);
   }
 
-  const subtitleActivationObserver = new MutationObserver(() => {
-    if (
-      isEnabled &&
-      !hasTranslatedForCurrentVideo &&
-      !pollIntervalId &&
-      currentVideoId &&
-      getVideoId() === currentVideoId &&
-      areSubtitlesEnabled()
-    ) {
-      logImportant('Subtitles enabled by the user; applying the saved language.', { videoId: currentVideoId });
+  function syncSubtitleState() {
+    const subtitlesAreEnabled = areSubtitlesEnabled();
+    if (subtitlesWereEnabled === subtitlesAreEnabled) return;
+    subtitlesWereEnabled = subtitlesAreEnabled;
+
+    // A fresh activation is meaningful even after a successful selection in
+    // this video. Do not let the previous success latch block this transition.
+    if (!subtitlesAreEnabled) {
+      stopTranslationProcess();
+      hasTranslatedForCurrentVideo = false;
+      return;
+    }
+
+    if (isEnabled && settingsReady && getVideoId()) {
+      logImportant('Captions activated; applying the saved language.', { videoId: getVideoId() });
       startTranslationProcess();
     }
-  });
+  }
+
+  const subtitleActivationObserver = new MutationObserver(syncSubtitleState);
   subtitleActivationObserver.observe(document.documentElement, {
+    // Buttons can be inserted already enabled during a YouTube navigation,
+    // rather than changing an existing aria-pressed attribute.
     attributes: true,
+    childList: true,
     attributeFilter: ['aria-pressed'],
     subtree: true
   });
 
   window.addEventListener('message', (event) => {
     if (event.source !== window) return;
-    if (event.data && event.data.type === 'YOUTUBE_AUTO_TRANSLATOR_SETTINGS') {
-      const oldEnabled = isEnabled;
-      const oldLang = preferredLanguage;
+    if (!event.data || event.data.type !== 'YOUTUBE_AUTO_TRANSLATOR_SETTINGS') return;
 
-      isEnabled = event.data.isEnabled;
-      preferredLanguage = event.data.preferredLanguage;
+    const wasReady = settingsReady;
+    const wasEnabled = isEnabled;
+    const oldLanguage = preferredLanguage;
+    const language = normalizeLanguage(event.data.preferredLanguage);
 
-      logImportant('Received settings update', { enabled: isEnabled, lang: preferredLanguage });
+    if (language) preferredLanguage = language;
+    isEnabled = event.data.isEnabled !== false;
+    settingsReady = true;
 
-      if (isEnabled && (oldEnabled !== isEnabled || oldLang !== preferredLanguage || getVideoId() !== currentVideoId)) {
-        hasTranslatedForCurrentVideo = false;
-        lastTracklistHash = '';
-        lastTracklistAttempt = 0;
-        startTranslationProcess();
-      }
+    logImportant('Received settings update', { enabled: isEnabled, lang: preferredLanguage });
+
+    if (!isEnabled) {
+      stopTranslationProcess();
+      return;
+    }
+
+    if (!wasReady || wasEnabled !== isEnabled || oldLanguage !== preferredLanguage || !hasTranslatedForCurrentVideo) {
+      startTranslationProcess();
     }
   });
 
   window.postMessage({ type: 'REQUEST_YOUTUBE_AUTO_TRANSLATOR_SETTINGS' }, '*');
 
-  document.addEventListener('yt-navigate-finish', () => {
-    logImportant('YouTube navigation finished.', {});
+  function handleNavigation() {
+    const videoId = getVideoId();
+    stopTranslationProcess();
     hasTranslatedForCurrentVideo = false;
-    lastTracklistHash = '';
-    lastTracklistAttempt = 0;
-    startTranslationProcess();
-  });
+    // Read the new/current button state before the next activation transition.
+    subtitlesWereEnabled = areSubtitlesEnabled();
+    if (isEnabled && settingsReady && videoId) startTranslationProcess();
+  }
 
-  document.addEventListener('yt-page-data-updated', () => {
-    hasTranslatedForCurrentVideo = false;
-    lastTracklistHash = '';
-    lastTracklistAttempt = 0;
-    startTranslationProcess();
-  });
+  document.addEventListener('yt-navigate-finish', handleNavigation);
+  document.addEventListener('yt-page-data-updated', handleNavigation);
 
+  subtitlesWereEnabled = areSubtitlesEnabled();
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', () => {
-      startTranslationProcess();
-    });
-  } else {
-    startTranslationProcess();
+    document.addEventListener('DOMContentLoaded', handleNavigation);
   }
 })();
